@@ -1050,6 +1050,61 @@ def test_apply_series_others_grouping_sql_compilation(database: Database) -> Non
         assert select_sql != groupby_sql
 
 
+def test_apply_series_others_grouping_casts_non_string_dimensions(
+    database: Database,
+) -> None:
+    """
+    Non-string series dimensions are cast to string inside the "Others" CASE.
+
+    The CASE mixes the kept value with the text literal 'Others'; without a
+    cast, strict engines reject the query (e.g. PostgreSQL reading 'Others'
+    as an integer). String dimensions keep their bare column, and adhoc
+    expressions without a known type are cast as well.
+    """
+    import sqlalchemy as sa
+
+    from superset.connectors.sqla.models import SqlaTable, TableColumn
+
+    table = SqlaTable(
+        database=database,
+        schema=None,
+        table_name="test_table",
+        columns=[TableColumn(column_name="store_id", type="INTEGER")],
+    )
+
+    def condition_factory(col_name: str, expr: Any) -> Any:
+        return sa.column("match") == 1
+
+    cases: list[tuple[Any, str]] = [
+        (sa.column("store_id", sa.Integer), "CAST(store_id AS VARCHAR)"),
+        (sa.column("flag", sa.Boolean), "CAST(flag AS VARCHAR)"),
+        (sa.column("day", sa.Date), "CAST(day AS VARCHAR)"),
+        (
+            sa.literal_column("(store_id + 1)").label("adhoc"),
+            "CAST((store_id + 1) AS VARCHAR)",
+        ),
+        (sa.column("name", sa.String), "THEN name ELSE"),
+    ]
+    for col, expected in cases:
+        result_select_exprs, result_groupby_columns = (
+            table._apply_series_others_grouping(
+                [col],
+                {col.name: col},
+                {col.name: col},
+                condition_factory,
+            )
+        )
+        for expr in (result_select_exprs[0], result_groupby_columns[col.name]):
+            sql = str(
+                expr.compile(
+                    dialect=postgresql.dialect(),
+                    compile_kwargs={"literal_binds": True},
+                )
+            )
+            assert expected in sql
+            assert "ELSE 'Others'" in sql
+
+
 def test_apply_series_others_grouping_no_label_in_groupby(database: Database) -> None:
     """
     Test that GROUP BY expressions don't get wrapped with make_sqla_column_compatible.
